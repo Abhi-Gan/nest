@@ -1,0 +1,10 @@
+# Install this in addition to requirements.txt only on an actual GPU instance
+# (e.g. g4dn.xlarge) -- adds TensorFlow GPU support and PyTorch for HGI.
+# Several GB of downloads; needs real disk space (the TA guide's
+# guidance of ~20 GiB free working space is for exactly this). Not needed (and
+# will just waste space/bandwidth) on CPU-only instances like t3.micro.
+#
+#   pip install -r requirements.txt -r requirements-gpu.txt
+#
+tensorflow[and-cuda]==2.22.0rc0
+torch==2.15.0

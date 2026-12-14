@@ -1,0 +1,15 @@
+geopandas==1.2.0
+huggingface_hub==2.7.0
+numpy==2.5.4
+onnxruntime==1.31.1
+pandas==3.1.0
+pyarrow==26.0.0
+requests==2.34.2
+scikit-learn==1.9.1  # PCA in build_poi_semantic_features.py
+scipy==1.18.1
+sentence-transformers==6.3.0  # frozen name+taxonomy POI embeddings, build_poi_semantic_features.py
+tqdm==4.70.1
+# CPU-only everywhere (mac, t3.micro testing, as a base on real GPU instances too).
+# On an actual GPU instance (e.g. g4dn.xlarge), also install requirements-gpu.txt --
+# there's no pip marker for "has an NVIDIA GPU", so this can't be automatic.
+tensorflow==2.22.0rc0
