@@ -271,5 +271,6 @@ src/poc/run_poc.sh` (its dataset is staged once by `src/poc/generate_upload_data
 
 ## License
 
-No license has been chosen yet, so default copyright applies: you may read the code, but
-reuse needs the authors' permission until a license is added.
+The code and documentation in this repository are released under the [MIT License](LICENSE).
+Data the pipeline downloads (Census files, Overture Places, MIND's weights) keeps its own
+terms; see Data and model sources above.
