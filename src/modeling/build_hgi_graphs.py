@@ -93,7 +93,13 @@ def home_and_context(polygons, neighbors, state):
 
 
 def save_graph(path, state, xy, categories, category_count, assigned, polygons, geometry,
-               region_graph, neighbors, halo_m):
+               region_graph, neighbors, halo_m, semantic=None):
+    """categories is always a basic_category-or-taxonomy.primary index, used for
+    hard_negatives()'s tract-similarity profiles regardless of mode -- that is a
+    structural part of HGI's training objective (Huang et al. 2023, §3.7), not a node
+    feature, so it stays unchanged between HGI and HGI'. semantic, when given (HGI'
+    mode), is the per-POI frozen name+taxonomy embedding (build_poi_semantic_features.py)
+    written as each node's actual input feature instead of categories itself."""
     home, context = home_and_context(polygons, neighbors, state)
     tracts = np.r_[home, context]
     tract_index = np.full(len(polygons), -1, dtype=np.int32)
@@ -131,10 +137,14 @@ def save_graph(path, state, xy, categories, category_count, assigned, polygons, 
         raise ValueError(f"State {state} needs at least two home tracts with POIs")
     area = shapely.area(geometry[home])
     starts, candidates = hard_negatives(region, category, len(home), category_count)
-    arrays = dict(geoid=polygons.GEOID.iloc[home].to_numpy(dtype=str), category=category,
+    arrays = dict(geoid=polygons.GEOID.iloc[home].to_numpy(dtype=str),
                   region=region, area=(area / area.sum()).astype(np.float32),
                   pool_nodes=pool_nodes.astype(np.int32), core_counts=core_counts,
                   candidate_starts=starts, candidates=candidates)
+    if semantic is None:
+        arrays["category"] = category
+    else:
+        arrays["semantic"] = semantic[selected]
     for name, graph in (("poi", poi_graph), ("tract", tract_graph)):
         graph.sort_indices()
         arrays.update({f"{name}_indptr": graph.indptr, f"{name}_indices": graph.indices,
@@ -156,9 +166,21 @@ def main():
     parser.add_argument("--states", help="Comma-separated state FIPS for a pilot")
     parser.add_argument("--halo-km", type=float, default=25)
     parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--semantic-features", type=Path, default=None,
+                        help="HGI' mode: build_poi_semantic_features.py's lookup table "
+                             "(poi_semantic_features.npz). When given, --places must be "
+                             "the extended raw cache (name/brand/taxonomy.primary "
+                             "columns, e.g. places_conus_semantic.parquet, not the "
+                             "basic_category-only places_conus.parquet) and each state's "
+                             "graph stores a continuous 'semantic' feature per POI "
+                             "instead of a 'category' index. taxonomy.primary stands in "
+                             "for basic_category for hard-negative bookkeeping only "
+                             "(unchanged training objective, not a node feature).")
     args = parser.parse_args()
     if args.workers < 1 or args.halo_km <= 0:
         parser.error("--workers and --halo-km must be positive")
+    semantic_mode = args.semantic_features is not None
+    category_col = "taxonomy" if semantic_mode else "category"
     tracts = pd.read_parquet(args.tracts, columns=["GEOID"])
     ids = pd.Index(tracts.GEOID.astype(str).str.zfill(11))
     if ids.has_duplicates:
@@ -191,8 +213,8 @@ def main():
     category_names = None
     if chosen != states:
         # Keep category IDs consistent with a full build for subset pilots.
-        category_names = sorted(pd.read_parquet(args.places, columns=["category"])
-                                .category.dropna().unique().tolist())
+        category_names = sorted(pd.read_parquet(args.places, columns=[category_col])
+                                [category_col].dropna().unique().tolist())
         inverse = Transformer.from_crs(5070, 4326, always_xy=True)
         filters = []
         halo = args.halo_km * 1_000
@@ -203,12 +225,30 @@ def main():
                                                                  x1 + halo, y1 + halo)
             filters.append([("lon", ">=", west), ("lat", ">=", south),
                             ("lon", "<=", east), ("lat", "<=", north)])
-    places = pd.read_parquet(args.places, columns=["lon", "lat", "category"],
-                             filters=filters).dropna()
-    values = pd.Categorical(places.category, categories=category_names)
+    read_cols = ["lon", "lat", "name", "brand", "taxonomy"] if semantic_mode else ["lon", "lat", "category"]
+    places = pd.read_parquet(args.places, columns=read_cols, filters=filters)
+    # brand is legitimately null for ~91% of places (chains only) -- don't drop those rows.
+    places = places.dropna(subset=[c for c in read_cols if c != "brand"])
+    values = pd.Categorical(places[category_col], categories=category_names)
     category_names = values.categories.tolist()
     transform = Transformer.from_crs(4326, 5070, always_xy=True)
     xy = np.column_stack(transform.transform(places.lon.to_numpy(), places.lat.to_numpy()))
+
+    semantic_vectors = None
+    semantic_dim = None
+    if semantic_mode:
+        from build_poi_semantic_features import build_text  # lazy: keeps this script's
+        # normal (non-semantic) path free of any extra import surface.
+        text = build_text(places)
+        lookup = np.load(args.semantic_features)
+        lookup_df = pd.DataFrame({"text": lookup["text"], "__idx": np.arange(len(lookup["text"]))})
+        merged = pd.DataFrame({"text": text}).merge(lookup_df, on="text", how="left")
+        missing = merged["__idx"].isna()
+        if missing.any():
+            parser.error(f"{int(missing.sum()):,} places have text not present in "
+                         "--semantic-features; rebuild it from the same --places file")
+        semantic_vectors = lookup["vector"][merged["__idx"].to_numpy(dtype=np.int64)]
+        semantic_dim = int(semantic_vectors.shape[1])
     del places
     if not len(xy) or not np.isfinite(xy).all():
         parser.error("POI input must contain finite coordinates")
@@ -228,13 +268,17 @@ def main():
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             tasks = [pool.submit(save_graph, staging / f"{state}.npz", state, xy, values.codes,
                                  len(category_names), assigned, polygons, geometry, tract_graph,
-                                 neighbors, args.halo_km * 1_000)
+                                 neighbors, args.halo_km * 1_000, semantic_vectors)
                      for state in chosen]
             for task in tasks:
                 task.result()
         manifest = dict(states=chosen, categories=category_names, halo_km=args.halo_km,
                         places=str(args.places.resolve()), polygons=str(args.polygons.resolve()),
-                        tracts=str(args.tracts.resolve()))
+                        tracts=str(args.tracts.resolve()),
+                        category_field=category_col,
+                        semantic_features=(str(args.semantic_features.resolve())
+                                          if semantic_mode else None),
+                        semantic_dim=semantic_dim)
         (staging / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         staging.rename(args.out_dir)
 

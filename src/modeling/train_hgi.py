@@ -42,7 +42,15 @@ class StateGraph:
             self.geoid = home
             self.n_home = len(home)
             self.n_tracts = len(graph["tract_indptr"]) - 1
-            self.category = torch.as_tensor(graph["category"], device=device, dtype=torch.long)
+            # category (int index, HGI) or semantic (float embedding, HGI') -- whichever
+            # this graph build stored as each POI node's input feature. HGI.node_map
+            # (nn.Embedding or nn.Linear) accepts either tensor type transparently.
+            if "semantic" in graph:
+                self.node_feature = torch.as_tensor(graph["semantic"], device=device,
+                                                    dtype=torch.float32)
+            else:
+                self.node_feature = torch.as_tensor(graph["category"], device=device,
+                                                    dtype=torch.long)
             pooled = graph["pool_nodes"]
             self.counts = graph["core_counts"]
             self.area = torch.as_tensor(graph["area"], device=device)
@@ -96,11 +104,21 @@ class StateGraph:
 class HGI(nn.Module):
     """HGI graph convolutions, attention pooling, and tract/state discriminators."""
 
-    def __init__(self, categories, width, heads):
+    def __init__(self, node_dim, width, heads, semantic=False):
         super().__init__()
-        # A lookup applies the same linear map as projecting one-hot categories.
-        self.category_map = nn.Embedding(categories, width)
-        nn.init.xavier_uniform_(self.category_map.weight)
+        # HGI (semantic=False): a lookup applies the same linear map as projecting
+        # one-hot categories, node_dim is the category vocabulary size.
+        # HGI' (semantic=True): a frozen name+taxonomy embedding (PCA'd to node_dim)
+        # is projected into width by an ordinary learned linear layer instead -- the
+        # embedding itself never receives gradient, only this projection does. Both
+        # modules are called identically (self.node_map(x)) in encode() below, so
+        # nothing downstream needs to know which one it is.
+        if semantic:
+            self.node_map = nn.Linear(node_dim, width)
+        else:
+            self.node_map = nn.Embedding(node_dim, width)
+            nn.init.xavier_uniform_(self.node_map.weight)
+        self.semantic = semantic
         self.poi_bias = nn.Parameter(torch.zeros(width))
         self.poi_activation = nn.PReLU(width)
         self.query = nn.Parameter(torch.empty(1, width))
@@ -165,8 +183,8 @@ class HGI(nn.Module):
         # With no in-tract POI, the tract convolution can still supply context.
         return pooled * has_poi
 
-    def encode(self, graph, categories):
-        poi = self.poi_activation(graph.poi_adj @ self.category_map(categories) + self.poi_bias)
+    def encode(self, graph, node_input):
+        poi = self.poi_activation(graph.poi_adj @ self.node_map(node_input) + self.poi_bias)
         pooled = self.pool(poi, graph)
         tract = self.tract_activation(graph.tract_adj @ self.tract_map(pooled) + self.tract_bias)
         return poi, tract[:graph.n_home]
@@ -176,13 +194,13 @@ class HGI(nn.Module):
         return F.softplus(sign * (poi[nodes] * tract[regions]).sum(dim=1)).sum()
 
     def loss(self, graph, rng, alpha, pair_batch):
-        def encode(categories):
-            return self.encode(graph, categories)
+        def encode(node_input):
+            return self.encode(graph, node_input)
 
         # Recompute these activations on backward to keep peak memory bounded.
-        poi, tract = checkpoint(encode, graph.category, use_reentrant=False)
-        shuffled = graph.category[torch.randperm(len(graph.category), device=graph.device)]
-        corrupt = checkpoint(lambda categories: encode(categories)[1], shuffled,
+        poi, tract = checkpoint(encode, graph.node_feature, use_reentrant=False)
+        shuffled = graph.node_feature[torch.randperm(len(graph.node_feature), device=graph.device)]
+        corrupt = checkpoint(lambda node_input: encode(node_input)[1], shuffled,
                              use_reentrant=False)
         context = torch.sigmoid(graph.area @ tract)
         discriminated = self.state_score(context)
@@ -218,7 +236,7 @@ def export(model, states, graph_dir, device, tracts_path, manifest, out_dir, poo
     with torch.inference_mode():
         for state in states:
             graph = StateGraph(graph_dir / f"{state}.npz", device, pool_chunk)
-            _, vectors = model.encode(graph, graph.category)
+            _, vectors = model.encode(graph, graph.node_feature)
             blocks.append(pd.DataFrame(vectors.cpu().numpy(), index=graph.geoid))
             del graph
     vectors = pd.concat(blocks, verify_integrity=True)
@@ -268,13 +286,15 @@ def main():
     manifest_bytes = (args.graphs / "manifest.json").read_bytes()
     graphs = json.loads(manifest_bytes)
     states = graphs["states"]
+    semantic_mode = graphs.get("semantic_dim") is not None
+    node_dim = graphs["semantic_dim"] if semantic_mode else len(graphs["categories"])
     config = dict(width=args.width, heads=args.heads, alpha=args.alpha, lr=args.lr,
                   warmup_steps=args.warmup_steps, pair_batch=args.pair_batch,
-                  pool_chunk=args.pool_chunk, seed=args.seed,
+                  pool_chunk=args.pool_chunk, seed=args.seed, semantic=semantic_mode,
                   graphs_sha256=hashlib.sha256(manifest_bytes).hexdigest())
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
-    model = HGI(len(graphs["categories"]), args.width, args.heads).to(device)
+    model = HGI(node_dim, args.width, args.heads, semantic=semantic_mode).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
 
     def step(graph, rng, step_number):
