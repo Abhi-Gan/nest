@@ -118,11 +118,13 @@ list is in each folder's README. A conda environment works too (`conda create -n
 python=3.12`, then the same `pip install`); avoid Anaconda's base environment, whose
 compiled packages break pyarrow.
 
-Extra packages, only for specific steps: `duckdb` (the Overture pull in
-`build_poi_cache.py`), `overturemaps` (only to look up the latest Overture release when no
-`--release` is given), `onnx` (the build tests in `test_mind_cache.py`, which skip without
-it), and [`requirements-gpu.txt`](requirements-gpu.txt) (PyTorch for HGI, CUDA TensorFlow)
-on a GPU machine.
+Extra packages, only for specific steps: `onnx` (the build tests in
+`test_mind_cache.py`, which skip without it), and
+[`requirements-gpu.txt`](requirements-gpu.txt) (PyTorch for HGI, CUDA TensorFlow) on a GPU
+machine. `duckdb` and `overturemaps` are in `requirements.txt` itself, not called out here
+as extras: `run_hgi_semantic_training.sh` invokes the Overture pull automatically as part
+of an unattended job, so they're no longer skippable the way they were when the only
+caller was a manually-run script.
 
 ## Reproducing from public sources (no AWS needed)
 

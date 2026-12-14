@@ -1,7 +1,9 @@
+duckdb==2.0.1  # Overture pull, build_poi_cache.py / build_poi_semantic_features.py
 geopandas==1.2.0
 huggingface_hub==2.7.0
 numpy==2.5.4
 onnxruntime==1.31.1
+overturemaps==2.1.1  # latest-release lookup when --release is omitted
 pandas==3.1.0
 pyarrow==26.0.0
 requests==2.34.2
