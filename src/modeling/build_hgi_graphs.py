@@ -240,7 +240,7 @@ def main():
         from build_poi_semantic_features import build_text  # lazy: keeps this script's
         # normal (non-semantic) path free of any extra import surface.
         text = build_text(places)
-        lookup = np.load(args.semantic_features)
+        lookup = np.load(args.semantic_features, allow_pickle=True)  # text is dtype=object
         lookup_df = pd.DataFrame({"text": lookup["text"], "__idx": np.arange(len(lookup["text"]))})
         merged = pd.DataFrame({"text": text}).merge(lookup_df, on="text", how="left")
         missing = merged["__idx"].isna()

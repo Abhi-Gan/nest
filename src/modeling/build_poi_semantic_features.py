@@ -192,11 +192,15 @@ def main(argv=None):
     print(f"{len(places):,} places with a name and a taxonomy.primary")
 
     places["text"] = build_text(places)
-    # Force a plain numpy fixed-width unicode array: places["text"] is pandas'
-    # pyarrow-backed string dtype here, so .unique() returns an ArrowStringArray, and
-    # ArrowStringArray.astype(str) stays a pandas extension type -- np.savez would
-    # silently box that as an object array, which allow_pickle=False then can't load.
-    unique_text = np.array(places["text"].unique().tolist(), dtype=str)
+    # dtype=object, not dtype=str: a fixed-width numpy unicode array pads every element
+    # to the length of the single longest string, so one outlier (e.g. 290 characters)
+    # blows up memory across all ~15.6M CONUS-scale unique strings -- hit this for real
+    # on EC2 (16.9 GiB for an otherwise-mostly-short-string array). dtype=object stores
+    # each string at its own length instead (loaded back with allow_pickle=True, since
+    # that's what object arrays require -- fine here, producer and consumer are both
+    # our own code). Also sidesteps places["text"].unique() returning a pandas
+    # pyarrow-backed ArrowStringArray rather than a plain numpy array.
+    unique_text = np.array(places["text"].unique().tolist(), dtype=object)
     print(f"{len(unique_text):,} unique (name, brand, taxonomy) strings "
           f"({len(unique_text) / len(places):.1%} of all places)")
 
