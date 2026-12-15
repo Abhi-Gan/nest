@@ -129,27 +129,66 @@ def build_text(places: pd.DataFrame) -> pd.Series:
 
 
 def embed_and_reduce(unique_text: np.ndarray, semantic_dim: int, batch_size: int,
-                     seed: int, log=print):
+                     seed: int, out_dir: Path, chunk: int = 200_000, log=print):
     """Frozen sentence embeddings for each unique text, then PCA to semantic_dim.
     Never touches ACS labels -- fit on the embeddings alone, same discipline as every
-    other HGI/POI-distance feature."""
+    other HGI/POI-distance feature.
+
+    Memory-bounded by construction, not just by chunking the GPU batches: at CONUS
+    scale (~15.6M unique strings), the raw 384-d embedding matrix is ~22 GiB
+    (15.6M x 384 x 4 bytes) -- model.encode()'s default behavior of returning one
+    concatenated array crashed a 16 GiB EC2 instance for real. Both the raw embeddings
+    and the PCA-reduced output are disk-backed memmaps (numpy.lib.format.open_memmap),
+    filled and read back `chunk` rows at a time, so at most one chunk's worth
+    (`chunk x 384 x 4` bytes, ~300 MB at the default) is ever live in RAM. IncrementalPCA
+    (not PCA) is the reason this works without re-encoding: it fits from one chunk at a
+    time via partial_fit, needing only that chunk in memory, at the cost of two
+    sequential disk passes over the (already-computed, not re-encoded) raw embeddings
+    instead of PCA's single in-memory fit_transform.
+
+    Returns (vectors, pca_or_None, temp_paths): temp_paths are the on-disk memmap
+    files backing the raw and reduced arrays -- the caller must keep them alive until
+    done reading `vectors` (e.g. through np.savez) and unlink them afterward."""
     from sentence_transformers import SentenceTransformer
-    from sklearn.decomposition import PCA
+    from sklearn.decomposition import IncrementalPCA
 
     log(f"Loading {MODEL_NAME} ...")
     model = SentenceTransformer(MODEL_NAME)
-    log(f"Embedding {len(unique_text):,} unique strings ...")
-    t0 = time.time()
-    raw = model.encode(unique_text.tolist(), batch_size=batch_size, show_progress_bar=True,
-                       normalize_embeddings=True)
-    log(f"  {time.time() - t0:.0f}s")
+    n = len(unique_text)
+    temp_paths = []
 
-    if semantic_dim >= raw.shape[1]:
-        return raw.astype(np.float32), None
-    pca = PCA(n_components=semantic_dim, random_state=seed)
-    reduced = pca.fit_transform(raw).astype(np.float32)
+    raw_path = out_dir / ".raw_embeddings.tmp.npy"
+    raw = np.lib.format.open_memmap(raw_path, mode="w+", dtype=np.float32,
+                                    shape=(n, RAW_EMBEDDING_DIM))
+    temp_paths.append(raw_path)
+    log(f"Embedding {n:,} unique strings (disk-backed, {chunk:,} rows at a time) ...")
+    t0 = time.time()
+    for start in range(0, n, chunk):
+        stop = min(start + chunk, n)
+        raw[start:stop] = model.encode(unique_text[start:stop].tolist(), batch_size=batch_size,
+                                       show_progress_bar=False, normalize_embeddings=True)
+        log(f"  {stop:,}/{n:,} ({time.time() - t0:.0f}s)")
+    raw.flush()
+    log(f"  embedding done, {time.time() - t0:.0f}s")
+
+    if semantic_dim >= RAW_EMBEDDING_DIM:
+        return raw, None, temp_paths
+
+    log(f"Fitting IncrementalPCA to {semantic_dim}-d ...")
+    pca = IncrementalPCA(n_components=semantic_dim)
+    for start in range(0, n, chunk):
+        pca.partial_fit(raw[start:start + chunk])
+
+    reduced_path = out_dir / ".reduced_embeddings.tmp.npy"
+    reduced = np.lib.format.open_memmap(reduced_path, mode="w+", dtype=np.float32,
+                                        shape=(n, semantic_dim))
+    temp_paths.append(reduced_path)
+    for start in range(0, n, chunk):
+        stop = min(start + chunk, n)
+        reduced[start:stop] = pca.transform(raw[start:stop])
+    reduced.flush()
     log(f"PCA to {semantic_dim}-d: {pca.explained_variance_ratio_.sum():.1%} variance retained")
-    return reduced, pca
+    return reduced, pca, temp_paths
 
 
 def main(argv=None):
@@ -212,11 +251,14 @@ def main(argv=None):
         return
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    vectors, pca = embed_and_reduce(unique_text, args.semantic_dim, args.batch_size, args.seed)
+    vectors, pca, temp_paths = embed_and_reduce(unique_text, args.semantic_dim, args.batch_size,
+                                                args.seed, args.out_dir)
 
     final = args.out_dir / "poi_semantic_features.npz"
     with open(final, "wb") as f:
         np.savez(f, text=unique_text, vector=vectors)
+    for path in temp_paths:  # done writing the real output -- release the memmap scratch files
+        path.unlink()
 
     manifest = {
         "kind": "poi_semantic_features", "model": MODEL_NAME,
