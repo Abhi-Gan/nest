@@ -182,13 +182,18 @@ def embed_and_reduce(unique_text: np.ndarray, semantic_dim: int, batch_size: int
     reduced_path = out_dir / ".reduced_embeddings.tmp.npy"
     reduced = np.lib.format.open_memmap(reduced_path, mode="w+", dtype=np.float32,
                                         shape=(n, semantic_dim))
-    temp_paths.append(reduced_path)
     for start in range(0, n, chunk):
         stop = min(start + chunk, n)
         reduced[start:stop] = pca.transform(raw[start:stop])
     reduced.flush()
     log(f"PCA to {semantic_dim}-d: {pca.explained_variance_ratio_.sum():.1%} variance retained")
-    return reduced, pca, temp_paths
+
+    # Free the ~22 GiB raw-embeddings file now, not after the final .npz is written --
+    # at CONUS scale, raw + reduced + the final .npz coexisting at once risked
+    # exceeding the instance's free disk space (~37 GiB needed vs. ~33 GiB free).
+    del raw
+    raw_path.unlink()
+    return reduced, pca, [reduced_path]
 
 
 def main(argv=None):
