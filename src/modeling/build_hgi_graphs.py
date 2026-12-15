@@ -236,20 +236,45 @@ def main():
 
     semantic_vectors = None
     semantic_dim = None
+    semantic_temp_path = None
     if semantic_mode:
         from build_poi_semantic_features import build_text  # lazy: keeps this script's
         # normal (non-semantic) path free of any extra import surface.
         text = build_text(places)
+        # Free the (up to ~19.9M-row) name/brand/taxonomy columns now -- nothing past
+        # this point needs `places` itself, only `text` (computed above) and `xy`
+        # (already computed before this block) -- rather than holding them alive
+        # through the lookup below too.
+        del places
+
+        # A plain Index.get_indexer, not a DataFrame .merge: a merge materializes a
+        # second ~len(text)-row frame just to look up 128 floats per place, which at
+        # full CONUS scale (not just a pilot's bbox-filtered subset) crashed a 16 GiB
+        # EC2 instance for real -- get_indexer returns only a small int64 array.
         lookup = np.load(args.semantic_features, allow_pickle=True)  # text is dtype=object
-        lookup_df = pd.DataFrame({"text": lookup["text"], "__idx": np.arange(len(lookup["text"]))})
-        merged = pd.DataFrame({"text": text}).merge(lookup_df, on="text", how="left")
-        missing = merged["__idx"].isna()
+        position = pd.Index(lookup["text"]).get_indexer(text)
+        missing = position < 0
         if missing.any():
             parser.error(f"{int(missing.sum()):,} places have text not present in "
                          "--semantic-features; rebuild it from the same --places file")
-        semantic_vectors = lookup["vector"][merged["__idx"].to_numpy(dtype=np.int64)]
-        semantic_dim = int(semantic_vectors.shape[1])
-    del places
+
+        # Disk-backed, filled in chunks: lookup["vector"][position] in one shot
+        # allocates a new len(text) x semantic_dim array (~10 GiB at full CONUS
+        # scale, 128-d) on top of everything else already resident -- the other half
+        # of the same crash. save_graph()'s semantic[selected] later only ever reads
+        # small per-state slices, so a memmap is as cheap to use as an in-RAM array.
+        semantic_dim = lookup["vector"].shape[1]
+        semantic_temp_path = args.out_dir.parent / f".{args.out_dir.name}-semantic.tmp.npy"
+        semantic_vectors = np.lib.format.open_memmap(semantic_temp_path, mode="w+",
+                                                      dtype=np.float32,
+                                                      shape=(len(position), semantic_dim))
+        chunk = 1_000_000
+        for start in range(0, len(position), chunk):
+            stop = min(start + chunk, len(position))
+            semantic_vectors[start:stop] = lookup["vector"][position[start:stop]]
+        semantic_vectors.flush()
+    else:
+        del places
     if not len(xy) or not np.isfinite(xy).all():
         parser.error("POI input must contain finite coordinates")
     assigned = np.full(len(xy), -1, dtype=np.int32)
@@ -272,6 +297,9 @@ def main():
                      for state in chosen]
             for task in tasks:
                 task.result()
+        if semantic_temp_path is not None:  # every save_graph() call is done reading it
+            del semantic_vectors
+            semantic_temp_path.unlink()
         manifest = dict(states=chosen, categories=category_names, halo_km=args.halo_km,
                         places=str(args.places.resolve()), polygons=str(args.polygons.resolve()),
                         tracts=str(args.tracts.resolve()),
