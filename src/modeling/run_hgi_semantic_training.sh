@@ -142,10 +142,20 @@ PY
         train_args+=(--resume)
     fi
     "$PYTHON" src/modeling/train_hgi.py "${train_args[@]}" || return
-    "$PYTHON" src/modeling/run_mlp.py --input-kind hgi \
-        --cache "$embeddings/hgi_cache.npz" --split-file "$SPLIT" \
-        --out-root "$job_dir/matryoshka" \
-        --hidden 512,512 --dropout 0.3 --weight-decay 0.01 --lr 0.001
+
+    if [[ -n "$states_arg" ]]; then
+        echo "Pilot run (--states $states_arg): skipping the run_mlp.py probe -- it scores"
+        echo "against splits.parquet, which covers all ~82,708 nationally-filtered tracts,"
+        echo "not just this pilot's states; data.py's embedding-coverage check correctly"
+        echo "refuses a cache with partial coverage (by design, not a bug to work around)."
+        echo "A pilot validates that training runs and the loss curve looks sane, not a"
+        echo "scored result -- that's what the full run is for."
+    else
+        "$PYTHON" src/modeling/run_mlp.py --input-kind hgi \
+            --cache "$embeddings/hgi_cache.npz" --split-file "$SPLIT" \
+            --out-root "$job_dir/matryoshka" \
+            --hidden 512,512 --dropout 0.3 --weight-decay 0.01 --lr 0.001
+    fi
 }
 
 run_job 2>&1 | tee -a "$job_dir/job.log"
