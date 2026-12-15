@@ -24,17 +24,25 @@ WIDTH=64
 POOL_CHUNK=131072
 EPOCHS=100
 SEMANTIC_DIM=128
+WARMUP_STEPS=40
 states_arg=""
 resume_id=""
 
 usage() {
     echo "Usage: bash src/modeling/run_hgi_semantic_training.sh [--resume JOB_ID] [--width N]" >&2
-    echo "       [--pool-chunk N] [--epochs N] [--semantic-dim N] [--states FIPS,FIPS,...]" >&2
+    echo "       [--pool-chunk N] [--epochs N] [--semantic-dim N] [--warmup-steps N]" >&2
+    echo "       [--states FIPS,FIPS,...]" >&2
     echo "" >&2
     echo "--states is for a pilot (build_hgi_graphs.py --states): graphs and the job" >&2
     echo "directory both get a _pilot suffix so a pilot never collides with the full" >&2
     echo "national build. Defaults to 20 epochs instead of 100 when --states is given," >&2
     echo "unless --epochs overrides it." >&2
+    echo "" >&2
+    echo "--warmup-steps also auto-scales for a pilot, unless explicitly given: warmup is" >&2
+    echo "defined in steps (one state processed = one step), so the same warmup_steps" >&2
+    echo "value reaches full LR within epoch 1 on the full 49-state run but takes" >&2
+    echo "proportionally longer (more epochs) on a pilot with fewer states -- scaled so a" >&2
+    echo "pilot's warmup finishes at the same point in training, not the same step count." >&2
     exit 2
 }
 
@@ -55,6 +63,9 @@ while [[ $# -gt 0 ]]; do
         --semantic-dim)
             [[ $# -ge 2 && $2 =~ ^[0-9]+$ ]] || usage
             SEMANTIC_DIM="$2"; shift 2 ;;
+        --warmup-steps)
+            [[ $# -ge 2 && $2 =~ ^[0-9]+$ ]] || usage
+            WARMUP_STEPS="$2"; shift 2 ;;
         --states)
             [[ $# -ge 2 ]] || usage
             states_arg="$2"; shift 2 ;;
@@ -69,6 +80,16 @@ if [[ -n "$states_arg" ]]; then
     GRAPHS="${GRAPHS}${pilot}"
     if [[ "$EPOCHS" == 100 ]]; then
         EPOCHS=20
+    fi
+    if [[ "$WARMUP_STEPS" == 40 ]]; then
+        # warmup is in steps (one state = one step), so the same warmup_steps value
+        # reaches full LR within epoch 1 on the 49-state full run but takes
+        # proportionally longer (more epochs) with fewer states -- scale down so a
+        # pilot's warmup still finishes within about one epoch, matching the full
+        # run's actual warmup-to-training-length ratio instead of its raw step count.
+        n_states=$(( $(tr -cd ',' <<< "$states_arg" | wc -c) + 1 ))
+        WARMUP_STEPS=$(( 40 * n_states / 49 ))
+        (( WARMUP_STEPS < 1 )) && WARMUP_STEPS=1
     fi
 fi
 
@@ -91,8 +112,9 @@ s3_uri="s3://cs-230-data/runs/${job_dir##*/}/"
 
 run_job() {
     local train_args=(--graphs "$GRAPHS" --out-dir "$embeddings" --epochs "$EPOCHS"
-                      --width "$WIDTH" --pool-chunk "$POOL_CHUNK")
-    echo "HGI-semantic job directory: $job_dir (width $WIDTH, pool-chunk $POOL_CHUNK, epochs $EPOCHS)"
+                      --width "$WIDTH" --pool-chunk "$POOL_CHUNK" --warmup-steps "$WARMUP_STEPS")
+    echo "HGI-semantic job directory: $job_dir (width $WIDTH, pool-chunk $POOL_CHUNK," \
+        "epochs $EPOCHS, warmup-steps $WARMUP_STEPS)"
     "$PYTHON" -c 'import torch; assert torch.cuda.is_available(), "PyTorch cannot see a CUDA GPU"; print(torch.cuda.get_device_name(0))' || return
 
     if [[ -f "$SEMANTIC_FEATURES_DIR/poi_semantic_features.npz" ]]; then
